@@ -64,8 +64,10 @@ functions.
 
 ## Install
 
-Extract `dist/paws.playerprofile-install.zip` into the game's `R2Northstar/`
-directory:
+`tools/package.py` stages a ready-to-copy folder at
+`dist/paws.playerprofile-install/` and also packs the same contents into
+`dist/paws.playerprofile-install.zip` for sharing. Copy the folder's contents
+(or extract the zip) into the game's `R2Northstar/` directory:
 
 ```text
 R2Northstar/
