@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,13 @@
 // (default cap 128 MiB, configurable by paws_playerprofile_max_mb) and passes it
 // to the engine's own config executor. The save path already uses a growing
 // CUtlBuffer and is not limited.
+//
+// Additionally, for Ion/Northstar profiles we hook FUN_180152520 (kind 1 path
+// builder) so both load and save of ARCHIVE_PLAYERPROFILE use
+// profile.<profile-name>.cfg (lowercase) in the same profile directory instead
+// of profile.cfg. The profile name comes from -profile= on the command line
+// (default R2Northstar). profile.cfg is neither read nor written, so each
+// profile bootstraps its own config independently.
 namespace {
 
 constexpr std::uintptr_t kLoadConfigRva = 0x154430;
@@ -81,11 +89,13 @@ static_assert(offsetof(NumericConVar, integer) == 0x5c);
 std::atomic_bool installed{false};
 std::atomic_bool attempted{false};
 LoadConfigFn originalLoad = nullptr;
-PathFn pathFn = nullptr;
+PathFn originalPath = nullptr;
 ExecConfigFn execFn = nullptr;
 void* registry = nullptr;
 FindVarFn findVar = nullptr;
 void* launcherLog = nullptr;
+std::string profileName;
+std::string profileConfigFilename;
 
 void WriteLogLine(const char* line)
 {
@@ -163,6 +173,98 @@ std::size_t MaxBytes()
     return static_cast<std::size_t>(megabytes) * 1024ull * 1024ull;
 }
 
+std::string GetProfileName()
+{
+    const char* cmd = GetCommandLineA();
+    if (cmd) {
+        const char* arg = std::strstr(cmd, "-profile=");
+        if (arg) {
+            const char* value = arg + 9;
+            std::string raw;
+            if (*value == '"') {
+                ++value;
+                const char* end = std::strchr(value, '"');
+                raw.assign(value, end ? static_cast<std::size_t>(end - value) : std::strlen(value));
+            } else {
+                const char* end = value;
+                while (*end && !std::isspace(static_cast<unsigned char>(*end)))
+                    ++end;
+                raw.assign(value, static_cast<std::size_t>(end - value));
+            }
+            if (!raw.empty())
+                return raw;
+        }
+    }
+    return "R2Northstar";
+}
+
+std::string MakeProfileConfigFilename(const std::string& rawProfile)
+{
+    std::string name = rawProfile;
+    // Northstar allows an absolute profile directory; use its final component.
+    while (!name.empty() && (name.back() == '/' || name.back() == '\\'))
+        name.pop_back();
+    const std::size_t slash = name.find_last_of("/\\");
+    if (slash != std::string::npos)
+        name = name.substr(slash + 1);
+    if (name.empty())
+        name = "R2Northstar";
+
+    // Northstar profiles are case-insensitive (they live on a case-insensitive
+    // filesystem on Windows/Wine), so normalize the config filename to lowercase.
+    for (char& c : name) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x20 || c == '<' || c == '>' || c == ':' || c == '"'
+            || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*')
+            c = '_';
+        else
+            c = static_cast<char>(std::tolower(u));
+    }
+    // Windows filenames cannot end in a dot or space.
+    while (!name.empty() && (name.back() == ' ' || name.back() == '.'))
+        name.pop_back();
+    if (name.empty())
+        name = "R2Northstar";
+    // "profile." + name + ".cfg" must fit a Windows filename component.
+    constexpr std::size_t kMaxName = 243;
+    if (name.size() > kMaxName)
+        name.resize(kMaxName);
+    return "profile." + name + ".cfg";
+}
+
+void ResolveProfileName()
+{
+    profileName = GetProfileName();
+    profileConfigFilename = MakeProfileConfigFilename(profileName);
+}
+
+void RewriteProfilePath(char* path, int outSize)
+{
+    if (profileConfigFilename.empty() || outSize <= 1)
+        return;
+    char* filename = path;
+    for (char* p = path; *p; ++p) {
+        if (*p == '/' || *p == '\\')
+            filename = p + 1;
+    }
+    if (std::strcmp(filename, "profile.cfg") != 0)
+        return;
+    const std::size_t dirLen = static_cast<std::size_t>(filename - path);
+    if (dirLen + profileConfigFilename.size() + 1 > static_cast<std::size_t>(outSize))
+        return;
+    std::memcpy(filename, profileConfigFilename.c_str(), profileConfigFilename.size() + 1);
+}
+
+bool __fastcall DetourPath(char* out, int outSize, int kind)
+{
+    if (!originalPath)
+        return false;
+    const bool ok = originalPath(out, outSize, kind);
+    if (ok && kind == 1)
+        RewriteProfilePath(out, outSize);
+    return ok;
+}
+
 bool ReadWholeFile(const char* path, std::vector<char>& text, std::size_t cap, bool& truncated)
 {
     truncated = false;
@@ -221,15 +323,17 @@ void __fastcall DetourLoadConfig(int kind)
                 originalLoad(kind);
             return;
         }
-        if (!pathFn || !execFn) {
+        if (!originalPath || !execFn) {
             if (originalLoad)
                 originalLoad(kind);
             return;
         }
 
         char path[0x400];
-        if (!pathFn(path, static_cast<int>(sizeof(path)), kind))
+        if (!originalPath(path, static_cast<int>(sizeof(path)), kind))
             return;
+        if (kind == 1)
+            RewriteProfilePath(path, static_cast<int>(sizeof(path)));
 
         const std::size_t cap = MaxBytes();
         std::vector<char> text;
@@ -276,27 +380,38 @@ bool InstallHook(HMODULE engine)
         return false;
     }
 
-    pathFn = reinterpret_cast<PathFn>(const_cast<char*>(base) + kPathRva);
     execFn = reinterpret_cast<ExecConfigFn>(const_cast<char*>(base) + kExecConfigRva);
     ResolveRegistry();
+    ResolveProfileName();
 
     if (MH_Initialize() != MH_OK) {
         Log("MinHook initialization failed");
         return false;
     }
-    void* target = const_cast<char*>(base) + kLoadConfigRva;
-    if (MH_CreateHook(target, reinterpret_cast<void*>(&DetourLoadConfig),
-                      reinterpret_cast<void**>(&originalLoad)) != MH_OK) {
-        Log("MinHook CreateHook failed");
+    void* pathTarget = const_cast<char*>(base) + kPathRva;
+    void* loadTarget = const_cast<char*>(base) + kLoadConfigRva;
+    if (MH_CreateHook(pathTarget, reinterpret_cast<void*>(&DetourPath),
+                      reinterpret_cast<void**>(&originalPath)) != MH_OK) {
+        Log("MinHook CreateHook(path) failed");
         return false;
     }
-    if (MH_EnableHook(target) != MH_OK) {
+    if (MH_CreateHook(loadTarget, reinterpret_cast<void*>(&DetourLoadConfig),
+                      reinterpret_cast<void**>(&originalLoad)) != MH_OK) {
+        MH_RemoveHook(pathTarget);
+        Log("MinHook CreateHook(load) failed");
+        return false;
+    }
+    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
+        MH_DisableHook(MH_ALL_HOOKS);
+        MH_RemoveHook(pathTarget);
+        MH_RemoveHook(loadTarget);
         Log("MinHook EnableHook failed");
         return false;
     }
     installed.store(true);
-    Log("archived config loader hooked (engine.dll+0x%llx)",
-        static_cast<unsigned long long>(kLoadConfigRva));
+    Log("archived config loader hooked (engine.dll+0x%llx), profile '%s' -> %s",
+        static_cast<unsigned long long>(kLoadConfigRva),
+        profileName.c_str(), profileConfigFilename.c_str());
     return true;
 }
 
