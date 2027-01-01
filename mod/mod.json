@@ -1,0 +1,31 @@
+{
+  "Name": "paws.playerprofile",
+  "Description": "Raises the engine's 16 KB load limit for archived config files (profile.cfg and settings.cfg) up to a configurable cap, default 128 MiB.",
+  "Version": "1.0.0",
+  "LoadPriority": 10,
+  "RequiredOnClient": false,
+  "PluginDependencies": [
+    "PAWS_PLAYERPROFILE"
+  ],
+  "ConVars": [
+    {
+      "Name": "paws_playerprofile_max_mb",
+      "DefaultValue": "128",
+      "Flags": "NEVER_AS_STRING | SERVER_CANNOT_QUERY"
+    },
+    {
+      "Name": "paws_playerprofile_log",
+      "DefaultValue": "1",
+      "Flags": "NEVER_AS_STRING | SERVER_CANNOT_QUERY"
+    }
+  ],
+  "Scripts": [
+    {
+      "Path": "paws_playerprofile_settings.nut",
+      "RunOn": "UI",
+      "UICallback": {
+        "Before": "PawsPlayerProfile_SettingsInit"
+      }
+    }
+  ]
+}
